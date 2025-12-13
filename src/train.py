@@ -9,7 +9,8 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler, RandomSampler, SequentialSampler, random_split
 from tqdm import tqdm
-from typing import Tuple
+from typing import Optional, Tuple
+import math
 from .config import TrainConfig, ExperimentCase
 from .dataset import BraTSDataset
 from .distribute import (
@@ -17,7 +18,8 @@ from .distribute import (
     get_rank,
     get_world_size,
     is_main_process,
-    EntropyDistributedSampler
+    EntropyDistributedSampler,
+    StaticRatioDistributedSampler,
 )
 from .metrics import DiceCELoss, dice_from_logits
 from .model import AttentionUNet3D
@@ -36,6 +38,7 @@ def init_epoch_metrics_csv(csv_path: str) -> None:
                 "epoch",
                 "train_loss",
                 "train_dice",
+                "avg_idle_time_per_batch",
                 "val_loss",
                 "val_dice",
                 "epoch_time_seconds",
@@ -48,6 +51,7 @@ def append_epoch_metrics_csv(
     epoch: int,
     train_loss: float,
     train_dice: float,
+    avg_idle_time_per_batch: float,
     val_loss: float,
     val_dice: float,
     epoch_time: float,
@@ -56,7 +60,15 @@ def append_epoch_metrics_csv(
     with open(csv_path, "a", newline="") as csv_file:
         writer = csv.writer(csv_file)
         writer.writerow(
-            [epoch, train_loss, train_dice, val_loss, val_dice, epoch_time]
+            [
+                epoch,
+                train_loss,
+                train_dice,
+                avg_idle_time_per_batch,
+                val_loss,
+                val_dice,
+                epoch_time,
+            ]
         )
 
 
@@ -83,6 +95,23 @@ def create_dataloaders(cfg: TrainConfig):
 
     train_entropies = [dataset.complexities[i] for i in train_dataset.indices]
 
+    # Determine per-rank batch sizes (case D allows asymmetric per-rank batches).
+    per_rank_batch_sizes: Optional[Tuple[int, int]] = None
+    local_batch_size = cfg.batch_size
+    if cfg.distributed and cfg.case == ExperimentCase.D:
+        if get_world_size() != 2:
+            raise RuntimeError(
+                f"Case D expects exactly 2 GPUs, got world_size={get_world_size()}"
+            )
+        if not (0.0 < cfg.static_ratio < 1.0):
+            raise RuntimeError(
+                f"static_ratio must be in (0,1), got {cfg.static_ratio}"
+            )
+        bs_rank0 = max(1, math.ceil(cfg.batch_size * cfg.static_ratio))
+        bs_rank1 = max(1, cfg.batch_size - bs_rank0)
+        per_rank_batch_sizes = (bs_rank0, bs_rank1)
+        local_batch_size = per_rank_batch_sizes[cfg.local_rank]
+
     if cfg.distributed:
         if cfg.case == ExperimentCase.C:
             # Entropy-balanced sampler for training
@@ -93,6 +122,19 @@ def create_dataloaders(cfg: TrainConfig):
                 shuffle=True,
                 seed=cfg.seed,
                 drop_last=False,
+            )
+        elif cfg.case == ExperimentCase.D:
+            # Static ratio split between GPU0 and GPU1 with per-rank batch sizes
+            if per_rank_batch_sizes is None:
+                raise RuntimeError("per_rank_batch_sizes must be set for case D")
+            train_sampler = StaticRatioDistributedSampler(
+                dataset_size=len(train_dataset),
+                gpu0_ratio=cfg.static_ratio,
+                batch_sizes_per_rank=per_rank_batch_sizes,  # type: ignore[arg-type]
+                num_replicas=get_world_size(),
+                rank=get_rank(),
+                shuffle=True,
+                seed=cfg.seed,
             )
         else:
             # Standard equal split for training
@@ -123,7 +165,7 @@ def create_dataloaders(cfg: TrainConfig):
 
     train_loader = DataLoader(
         train_dataset,
-        batch_size=cfg.batch_size,
+        batch_size=local_batch_size,
         sampler=train_sampler,
         shuffle=shuffle_train,
         num_workers=cfg.num_workers,
@@ -153,12 +195,12 @@ def train_one_epoch(
     device: torch.device,
     scaler: torch.amp.GradScaler,
     epoch: int,
-) -> Tuple[float, float, float]:
+) -> Tuple[float, float, float, float]:
     """
     Train for one epoch.
 
     Returns:
-        avg_loss, avg_dice, epoch_time_seconds
+        avg_loss, avg_dice, epoch_time_seconds, avg_idle_time_per_batch
     """
     model.train()
     start_time = time.perf_counter()
@@ -166,16 +208,19 @@ def train_one_epoch(
     running_loss = 0.0
     running_dice = 0.0
     total_samples = 0
+    idle_time_sum = 0.0
+    idle_time_count = 0
 
     # Create progress bar only on main process
     pbar = tqdm(
         train_loader,
         desc=f"Epoch {epoch} [Train]",
         disable=not is_main_process(),
-        leave=False,
+        leave=True,
     )
 
-    for batch in pbar:
+    for batch_idx, batch in enumerate(pbar):
+        batch_start = time.perf_counter()
         images = batch["image"].to(device, non_blocking=True)  # (B, C, D, H, W)
         labels = batch["label"].to(device, non_blocking=True)  # (B, D, H, W)
         batch_size = images.size(0)
@@ -202,6 +247,16 @@ def train_one_epoch(
         running_dice += dice * batch_size
         total_samples += batch_size
 
+        # Measure per-batch idle time (waiting time when one GPU finishes faster than others)
+        if cfg.distributed:
+            batch_duration = time.perf_counter() - batch_start
+            duration_tensor = torch.tensor([batch_duration], dtype=torch.float32, device=device)
+            dist.all_reduce(duration_tensor, op=dist.ReduceOp.MAX)
+            max_duration = duration_tensor.item()
+            idle_delta = max(0.0, max_duration - batch_duration)
+            idle_time_sum += idle_delta
+            idle_time_count += 1
+
         current_loss = loss.item()
         current_dice = dice
         pbar.set_postfix({"loss": f"{current_loss:.4f}", "dice": f"{current_dice:.4f}"})
@@ -221,7 +276,11 @@ def train_one_epoch(
     avg_dice = running_dice / max(total_samples, 1.0)
 
     epoch_time = time.perf_counter() - start_time
-    return avg_loss, avg_dice, epoch_time
+
+    # Calculate average idle time per batch
+    avg_idle_time = idle_time_sum / max(idle_time_count, 1.0) if idle_time_count > 0 else 0.0
+
+    return avg_loss, avg_dice, epoch_time, avg_idle_time
 
 
 def validate_one_epoch(
@@ -249,7 +308,7 @@ def validate_one_epoch(
         val_loader,
         desc=f"Epoch {epoch} [Val]",
         disable=not is_main_process(),
-        leave=False,
+        leave=True,
     )
 
     with torch.no_grad():
@@ -362,6 +421,19 @@ def run_training(cfg: TrainConfig) -> None:
     # Dataloaders
     train_loader, val_loader, train_sampler, val_sampler = create_dataloaders(cfg)
 
+    if cfg.distributed and cfg.case == ExperimentCase.D:
+        # Sanity check: ensure all ranks see the same number of training batches.
+        local_batches = torch.tensor([len(train_loader)], device=device, dtype=torch.int64)
+        dist.all_reduce(local_batches, op=dist.ReduceOp.MIN)
+        min_batches = local_batches.item()
+        dist.all_reduce(local_batches, op=dist.ReduceOp.MAX)
+        max_batches = local_batches.item()
+        if min_batches != max_batches:
+            raise RuntimeError(
+                f"Static ratio sampler produced mismatched num_batches across ranks: "
+                f"min={min_batches}, max={max_batches}"
+            )
+
     # Model / optimizer / loss
     model = AttentionUNet3D(
         in_channels=cfg.in_channels,
@@ -399,6 +471,9 @@ def run_training(cfg: TrainConfig) -> None:
     # Make sure all ranks start together
     barrier()
 
+    # Track end time of previous epoch for inter-epoch time calculation
+    prev_epoch_end_time = None
+
     for epoch in range(1, cfg.num_epochs + 1):
         if cfg.distributed:
             # Ensure sampler shuffling is synchronized across ranks
@@ -407,7 +482,14 @@ def run_training(cfg: TrainConfig) -> None:
             if hasattr(val_sampler, "set_epoch"):
                 val_sampler.set_epoch(epoch)
 
-        train_loss, train_dice, train_time = train_one_epoch(
+        # Measure inter-epoch time (time between end of previous epoch and start of this epoch)
+        # This is measured right before train_one_epoch() starts
+        inter_epoch_time = None
+        if prev_epoch_end_time is not None:
+            epoch_start_time = time.perf_counter()
+            inter_epoch_time = epoch_start_time - prev_epoch_end_time
+
+        train_loss, train_dice, train_time, avg_idle_time = train_one_epoch(
             cfg=cfg,
             model=model,
             train_loader=train_loader,
@@ -417,6 +499,25 @@ def run_training(cfg: TrainConfig) -> None:
             scaler=scaler,
             epoch=epoch,
         )
+
+        # Aggregate per-batch idle time across ranks (mean) for logging
+        mean_idle_time = avg_idle_time
+        if cfg.distributed:
+            idle_tensor = torch.tensor([avg_idle_time], device=device, dtype=torch.float32)
+            dist.all_reduce(idle_tensor, op=dist.ReduceOp.SUM)
+            idle_tensor /= get_world_size()
+            mean_idle_time = float(idle_tensor.item())
+
+        # Persist per-rank per-batch idle time to separate TSV files
+        # This measures when one GPU waits for another GPU during batch processing
+        idle_time_tsv_path = os.path.join(cfg.output_dir, f"idle_time_rank{cfg.rank}.tsv")
+        if epoch == 1:
+            with open(idle_time_tsv_path, "w", newline="") as f:
+                writer = csv.writer(f, delimiter='\t')
+                writer.writerow(["epoch", "avg_idle_time_per_batch_seconds"])
+        with open(idle_time_tsv_path, "a", newline="") as f:
+            writer = csv.writer(f, delimiter='\t')
+            writer.writerow([epoch, avg_idle_time])
 
         val_loss, val_dice = validate_one_epoch(
             cfg=cfg,
@@ -434,12 +535,17 @@ def run_training(cfg: TrainConfig) -> None:
                 f"Val loss: {val_loss:.4f}, Val Dice: {val_dice:.4f}, "
                 f"Epoch time: {train_time:.2f}s"
             )
+            if cfg.distributed:
+                logger.info(
+                    f"\tAvg idle time per batch (mean over ranks): {mean_idle_time:.4f}s"
+                )
             logger.info(f"\tDice Score: {val_dice:.4f}")
             append_epoch_metrics_csv(
                 csv_path=metrics_csv_path,
                 epoch=epoch,
                 train_loss=train_loss,
                 train_dice=train_dice,
+                avg_idle_time_per_batch=mean_idle_time,
                 val_loss=val_loss,
                 val_dice=val_dice,
                 epoch_time=train_time,

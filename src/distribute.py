@@ -2,10 +2,11 @@
 
 import os
 import math
+import datetime
 import torch
 import numpy as np
 import torch.distributed as dist
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from torch.utils.data import Sampler
 
 
@@ -26,8 +27,18 @@ def init_distributed_mode(cfg) -> None:
     if not cfg.distributed:
         return
 
+    # Proactively enable NCCL async error handling to avoid silent hangs.
+    os.environ.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")
+
     torch.cuda.set_device(cfg.local_rank)
-    dist.init_process_group(backend="nccl", init_method="env://")
+    # Explicitly pin each rank to its CUDA device to avoid NCCL guessing,
+    # which can hang if rank-to-device mapping is mismatched.
+    dist.init_process_group(
+        backend="nccl",
+        init_method="env://",
+        device_id=cfg.local_rank,
+        timeout=datetime.timedelta(minutes=1),
+    )
     dist.barrier()
 
 
@@ -68,6 +79,97 @@ def reduce_tensor(tensor: torch.Tensor, average: bool = True) -> torch.Tensor:
     if average:
         rt /= get_world_size()
     return rt
+
+
+class StaticRatioDistributedSampler(Sampler[int]):
+    """
+    Deterministic sampler for 2 GPUs that assigns a fixed percentage of samples
+    to rank 0 (GPU0) and pads so both ranks run the same number of steps even
+    when batch sizes differ.
+    """
+
+    def __init__(
+        self,
+        dataset_size: int,
+        gpu0_ratio: float,
+        batch_sizes_per_rank: Tuple[int, int],
+        *,
+        num_replicas: Optional[int] = None,
+        rank: Optional[int] = None,
+        shuffle: bool = True,
+        seed: int = 0,
+    ) -> None:
+        if num_replicas is None:
+            num_replicas = get_world_size()
+        if rank is None:
+            rank = get_rank()
+
+        if num_replicas != 2:
+            raise ValueError(
+                f"StaticRatioDistributedSampler supports exactly 2 replicas, got {num_replicas}"
+            )
+        if not 0.0 < gpu0_ratio < 1.0:
+            raise ValueError(f"gpu0_ratio must be in (0,1), got {gpu0_ratio}")
+        if dataset_size <= 0:
+            raise ValueError("dataset_size must be positive")
+        if len(batch_sizes_per_rank) != 2:
+            raise ValueError("batch_sizes_per_rank must have length 2")
+
+        self.dataset_size = int(dataset_size)
+        self.gpu0_ratio = float(gpu0_ratio)
+        self.batch_sizes_per_rank = batch_sizes_per_rank
+        self.num_replicas = num_replicas
+        self.rank = rank
+        self.shuffle = shuffle
+        self.seed = seed
+
+        # Split counts
+        split_rank0 = int(round(self.dataset_size * self.gpu0_ratio))
+        split_rank0 = max(0, min(split_rank0, self.dataset_size))
+        shard_lengths = (split_rank0, self.dataset_size - split_rank0)
+
+        # Compute shared step count so both ranks take the same number of iterations.
+        steps_rank0 = math.ceil(shard_lengths[0] / max(1, batch_sizes_per_rank[0]))
+        steps_rank1 = math.ceil(shard_lengths[1] / max(1, batch_sizes_per_rank[1]))
+        self.steps = max(steps_rank0, steps_rank1)
+
+        # Per-rank padded sample counts to align steps.
+        self.num_samples_rank = (
+            self.steps * batch_sizes_per_rank[0],
+            self.steps * batch_sizes_per_rank[1],
+        )
+        self.epoch = 0
+
+    def __iter__(self):
+        indices = list(range(self.dataset_size))
+
+        if self.shuffle:
+            g = torch.Generator()
+            g.manual_seed(self.seed + self.epoch)
+            indices = torch.randperm(self.dataset_size, generator=g).tolist()
+
+        split_rank0 = int(round(self.dataset_size * self.gpu0_ratio))
+        split_rank0 = max(0, min(split_rank0, self.dataset_size))
+        shards = (indices[:split_rank0], indices[split_rank0:])
+        shard_indices = shards[self.rank]
+
+        target_len = self.num_samples_rank[self.rank]
+        if len(shard_indices) >= target_len:
+            shard_indices = shard_indices[:target_len]
+        else:
+            needed = target_len - len(shard_indices)
+            if not shard_indices:
+                shard_indices = (indices * ((needed // len(indices)) + 1))[:target_len]
+            else:
+                shard_indices = shard_indices + (shard_indices * ((needed // len(shard_indices)) + 1))[:needed]
+
+        return iter(shard_indices)
+
+    def __len__(self) -> int:
+        return self.num_samples_rank[self.rank]
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
 
 
 class EntropyDistributedSampler(Sampler[int]):

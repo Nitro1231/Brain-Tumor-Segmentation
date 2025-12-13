@@ -32,8 +32,13 @@ def parse_args() -> argparse.Namespace:
         "--case",
         type=str,
         default="A",
-        choices=["A", "B", "C"],
-        help="Case A: single GPU; Case B: 2 GPU equal split; Case C: 2 GPU entropy-balanced.",
+        choices=["A", "B", "C", "D"],
+        help=(
+            "Case A: single GPU; "
+            "Case B: 2 GPU equal split; "
+            "Case C: 2 GPU entropy-balanced; "
+            "Case D: 2 GPU static ratio split (gpu0_ratio vs gpu1_ratio)."
+        ),
     )
     parser.add_argument(
         "--epochs",
@@ -60,6 +65,12 @@ def parse_args() -> argparse.Namespace:
         metavar=("D", "H", "W"),
         default=None,
         help="Optional patch size for center crop/pad (D H W).",
+    )
+    parser.add_argument(
+        "--static_ratio",
+        type=float,
+        default=None,
+        help="Fraction of per-batch samples for GPU1 when using case D (0 < r < 1).",
     )
     parser.add_argument(
         "--no_amp",
@@ -95,6 +106,8 @@ def main() -> None:
         cfg.patch_size = tuple(args.patch_size)
     if args.no_amp:
         cfg.use_amp = False
+    if args.static_ratio is not None:
+        cfg.static_ratio = args.static_ratio
 
     # Enable cuDNN autotuner for faster convs when input sizes are stable
     torch.backends.cudnn.benchmark = True

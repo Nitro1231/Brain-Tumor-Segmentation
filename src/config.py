@@ -9,6 +9,7 @@ class ExperimentCase(Enum):
     A = 'A'  # single GPU
     B = 'B'  # 2-GPU, naive equal split (standard DistributedSampler)
     C = 'C'  # 2-GPU, entropy-balanced split
+    D = 'D'  # 2-GPU, static ratio split (gpu0_ratio vs gpu1_ratio)
 
 
 @dataclass
@@ -35,6 +36,8 @@ class TrainConfig:
 
     # Experiment case selection
     case: ExperimentCase = ExperimentCase.A
+    # For case D: fraction of per-batch workload assigned to rank 0 (GPU0)
+    static_ratio: float = 0.5
 
     # Preprocessing
     normalize_per_channel: bool = True
